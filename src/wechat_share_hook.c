@@ -1,150 +1,59 @@
-/*
- * wechat_share_hook.c — Seamless On-Demand Wayland VoIP Screen-Share Hook for WeChat 4.x
- * SPDX-License-Identifier: MIT
- *
- * How it works:
- *   WeChat Linux 4.x (`xwechat`) runs its main Qt6 UI natively on Wayland, but compiled its
- *   VoIP `third_party/webrtc/modules/desktop_capture` module with X11 only (no PipeWire).
- *
- *   Using <2ms in-memory ELF signature scanning (`dl_iterate_phdr`) with zero hardcoded
- *   version offsets, this shim:
- *     1. Intercepts `SharedXDisplay::CreateDefault() -> static XOpenDisplay() -> getenv("DISPLAY")`
- *        to wake `wechat-share-bridge` BEFORE WeChat pops up its `WindowStaysOnTopHint` modal
- *        picker (`选择共享的画面`) and BEFORE `WindowCapturerX11::GetSourceList()` enumerates windows.
- *     2. Intercepts `DesktopCapturer::IsRunningUnderWayland() -> getenv("WAYLAND_DISPLAY")`
- *        and returns NULL at that single instruction so VoIP capture proceeds via X11 while
- *        WeChat's own Qt6 UI stays 100% native Wayland (sharp fractional HiDPI + Fcitx5).
- *     3. Immediately strips `LD_PRELOAD` after constructor init so WeChat's Chromium mini-program
- *        and built-in browser subprocesses (`WeChatAppEx`) run completely untouched.
- */
-
+// SPDX-License-Identifier: MIT
+// WeChat links X11/WebRTC statically. Only handle its two capture call sites.
+// No matching signature means no automatic launch. Manual capture still works.
 #define _GNU_SOURCE
 #include <dlfcn.h>
-#include <elf.h>
-#include <fcntl.h>
+#include <execinfo.h>
+#include <glib.h>
 #include <link.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
-#ifndef BRIDGE_BIN
-#define BRIDGE_BIN "/usr/local/bin/wechat-share-bridge"
-#endif
+static char *(*next_getenv)(const char *);
+static uintptr_t wechat_is_wayland_ret;
+static uintptr_t wechat_xopendisplay_env_ret;
+static uintptr_t wechat_shared_xdisplay_ret;
+static char *bridge, *xid_file, *state_file;
+static GMutex launch_mutex;
+static gint64 retry_after;
 
-typedef void *(*dlsym_fn_t)(void *, const char *);
-typedef char *(*getenv_fn_t)(const char *);
-
-static dlsym_fn_t real_dlsym_fn = NULL;
-static getenv_fn_t real_getenv_fn = NULL;
-
-static int is_wechat_main = 0;
-static uintptr_t wechat_is_wayland_ret = 0;
-static uintptr_t wechat_xopendisplay_env_ret = 0;
-static uintptr_t wechat_shared_xdisplay_ret = 0;
-
-static int str_ends_with(const char *s, const char *suffix) {
-    if (!s || !suffix) return 0;
-    size_t ls = strlen(s), lf = strlen(suffix);
-    return ls >= lf && strcmp(s + ls - lf, suffix) == 0;
+static int bridge_state(void)
+{
+    g_autofree char *xid = NULL, *state = NULL;
+    if (!g_file_get_contents(xid_file, &xid, NULL, NULL)) return 0;
+    int pid;
+    if (sscanf(xid, "%d", &pid) != 1 || pid <= 1 || kill(pid, 0)) return 0;
+    return g_file_get_contents(state_file, &state, NULL, NULL) &&
+           g_str_equal(state, "streaming\n") ? 2 : 1;
 }
 
-static void init_real_getenv(void) {
-    if (real_getenv_fn) return;
-    if (!real_dlsym_fn) {
-        real_dlsym_fn = (dlsym_fn_t)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
-        if (!real_dlsym_fn)
-            real_dlsym_fn = (dlsym_fn_t)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
-        if (!real_dlsym_fn)
-            real_dlsym_fn = (dlsym_fn_t)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.17");
-    }
-    real_getenv_fn = real_dlsym_fn ? (getenv_fn_t)real_dlsym_fn(RTLD_NEXT, "getenv") : NULL;
-}
-
-static void get_runtime_file(char *buf, size_t sz, const char *suffix) {
-    const char *rdir = real_getenv_fn ? real_getenv_fn("XDG_RUNTIME_DIR") : NULL;
-    if (rdir && rdir[0])
-        snprintf(buf, sz, "%s/wechat-share-bridge.%s", rdir, suffix);
-    else
-        snprintf(buf, sz, "/run/user/%u/wechat-share-bridge.%s", (unsigned)getuid(), suffix);
-}
-
-static int get_bridge_state(void) {
-    char xid_path[256], state_path[256];
-    get_runtime_file(xid_path, sizeof(xid_path), "xid");
-    get_runtime_file(state_path, sizeof(state_path), "state");
-
-    FILE *f = fopen(xid_path, "re");
-    if (!f) return 0;
-    int pid = 0;
-    int alive = (fscanf(f, "%d", &pid) == 1 && pid > 1 && kill((pid_t)pid, 0) == 0);
-    fclose(f);
-    if (!alive) return 0;
-
-    FILE *sf = fopen(state_path, "re");
-    if (!sf) return 1;
-    char st[32] = {0};
-    if (fgets(st, sizeof(st), sf) != NULL) {
-        if (strncmp(st, "streaming", 9) == 0) {
-            fclose(sf);
-            return 2;
-        }
-        if (strncmp(st, "cancelled", 9) == 0) {
-            fclose(sf);
-            return -1;
-        }
-    }
-    fclose(sf);
-    return 1;
-}
-
-static void ensure_bridge_started_and_ready(void) {
-    int st = get_bridge_state();
-    if (st == 2) return;
-
-    if (st <= 0) {
-        char xid_path[256], state_path[256];
-        get_runtime_file(xid_path, sizeof(xid_path), "xid");
-        get_runtime_file(state_path, sizeof(state_path), "state");
-        unlink(xid_path);
-        unlink(state_path);
-
-        pid_t pid = fork();
-        if (pid == 0) {
-            pid_t pid2 = fork();
-            if (pid2 == 0) {
-                setsid();
-                unsetenv("LD_PRELOAD");
-                int devnull = open("/dev/null", O_RDWR);
-                if (devnull >= 0) {
-                    dup2(devnull, STDIN_FILENO);
-                    dup2(devnull, STDOUT_FILENO);
-                    dup2(devnull, STDERR_FILENO);
-                    if (devnull > 2) close(devnull);
-                }
-                long maxfd = sysconf(_SC_OPEN_MAX);
-                if (maxfd < 0 || maxfd > 4096) maxfd = 1024;
-                for (int fd = 3; fd < (int)maxfd; fd++) close(fd);
-                execl(BRIDGE_BIN, BRIDGE_BIN, "--auto", (char *)NULL);
-                _exit(127);
-            }
-            _exit(0);
-        } else if (pid > 0) {
-            waitpid(pid, NULL, 0);
+static void ensure_bridge(void)
+{
+    g_autoptr(GMutexLocker) lock = g_mutex_locker_new(&launch_mutex);
+    int state = bridge_state();
+    if (state == 2 || g_get_monotonic_time() < retry_after) return;
+    if (!state) {
+        char *argv[] = { bridge, "--auto", NULL };
+        g_autoptr(GError) error = NULL;
+        if (!g_spawn_async(NULL, argv, NULL, G_SPAWN_DEFAULT, NULL, NULL, NULL, &error)) {
+            g_printerr("wechat-share: %s\n", error->message);
+            return;
         }
     }
 
-    for (int i = 0; i < 600; i++) {
-        int cur = get_bridge_state();
-        if (cur == 2 || cur == -1) break;
-        if (i > 25 && cur == 0) break;
-        usleep(50000);
+    // The picker enumerates X11 windows immediately after XOpenDisplay.
+    // Wait for a mapped, painted window, or let the original picker continue.
+    for (int i = 0; i < 600; ++i) {
+        int current = bridge_state();
+        if (current == 2) return;
+        if (!current && (state == 1 || i >= 30)) break;
+        state = current;
+        g_usleep(50000);
     }
+    retry_after = g_get_monotonic_time() + 2 * G_USEC_PER_SEC;
 }
 
 #if defined(__x86_64__)
@@ -197,10 +106,10 @@ static const uint8_t *find_cstr_in_ro(const struct main_elf_segs *segs, const ch
     return NULL;
 }
 
-static int addr_in_rx(const struct main_elf_segs *segs, uintptr_t addr) {
+static int readable_code(const struct main_elf_segs *segs, uintptr_t addr) {
     for (int i = 0; i < segs->n_rx; i++) {
         uintptr_t s = (uintptr_t)segs->rx[i].start;
-        if (addr >= s && addr < s + segs->rx[i].size)
+        if (addr >= s && addr - s <= segs->rx[i].size && segs->rx[i].size - (addr - s) >= 68)
             return 1;
     }
     return 0;
@@ -227,7 +136,7 @@ static void resolve_wechat_signatures(void) {
                 (code[i + 2] & 0xc7) == 0x05) {
                 int32_t disp = 0;
                 memcpy(&disp, code + i + 3, 4);
-                const uint8_t *target = code + i + 7 + disp;
+                const uint8_t *target = (const uint8_t *)((uintptr_t)(code + i + 7) + disp);
 
                 if (!wechat_is_wayland_ret && str_wl_disp && target == str_wl_disp) {
                     for (size_t j = i + 7; j < i + 20 && j + 11 < sz; j++) {
@@ -246,8 +155,8 @@ static void resolve_wechat_signatures(void) {
                         if (code[j] == 0xe8) {
                             int32_t rel = 0;
                             memcpy(&rel, code + j + 1, 4);
-                            uintptr_t callee = (uintptr_t)(code + j + 5 + rel);
-                            if (!addr_in_rx(&segs, callee))
+                            uintptr_t callee = (uintptr_t)(code + j + 5) + rel;
+                            if (!readable_code(&segs, callee))
                                 continue;
                             const uint8_t *fn = (const uint8_t *)callee;
                             if (fn[0] != 0x55)
@@ -271,50 +180,47 @@ static void resolve_wechat_signatures(void) {
 #endif
 
 __attribute__((constructor))
-static void hook_init(void) {
-    init_real_getenv();
+static void init(void)
+{
+    next_getenv = dlsym(RTLD_NEXT, "getenv");
+    const char *preload = next_getenv("WECHAT_SAVED_PRELOAD");
+    if (preload && *preload) setenv("LD_PRELOAD", preload, 1);
+    else unsetenv("LD_PRELOAD");
+    unsetenv("WECHAT_SAVED_PRELOAD");
 
-    char exe[512] = {0};
-    ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
-    if (n > 0) exe[n] = '\0';
-
-    if (str_ends_with(exe, "/wechat")) {
-        is_wechat_main = 1;
+    g_autofree char *exe = g_file_read_link("/proc/self/exe", NULL);
+    const char *dir = next_getenv("XDG_RUNTIME_DIR");
+    if (!exe || !g_str_has_suffix(exe, "/wechat") || !dir) return;
+    Dl_info info;
+    if (!dladdr(init, &info)) return;
+    g_autofree char *libdir = g_path_get_dirname(info.dli_fname);
+    bridge = g_build_filename(libdir, "wechat-share-bridge", NULL);
+    xid_file = g_build_filename(dir, "wechat-share-bridge.xid", NULL);
+    state_file = g_build_filename(dir, "wechat-share-bridge.state", NULL);
 #if defined(__x86_64__)
-        resolve_wechat_signatures();
+    resolve_wechat_signatures();
 #endif
-    }
-    unsetenv("LD_PRELOAD");
+    if (next_getenv("WECHAT_SHARE_DEBUG"))
+        g_printerr("wechat-share: display=%d wayland=%d\n",
+                   !!wechat_xopendisplay_env_ret, !!wechat_is_wayland_ret);
 }
 
-__attribute__((noinline))
-char *getenv(const char *name) {
-    if (!real_getenv_fn)
-        init_real_getenv();
-
-#if defined(__x86_64__)
-    if (is_wechat_main && name) {
-        if (wechat_xopendisplay_env_ret && name[0] == 'D' && strcmp(name, "DISPLAY") == 0) {
-            uintptr_t ret = (uintptr_t)__builtin_return_address(0);
-            if (ret == wechat_xopendisplay_env_ret) {
-                const uintptr_t *fp = (const uintptr_t *)__builtin_frame_address(0);
-                if (fp && fp[1] == ret) {
-                    for (int idx = 20; idx <= 44; idx++) {
-                        if (fp[idx] == wechat_shared_xdisplay_ret) {
-                            ensure_bridge_started_and_ready();
-                            break;
-                        }
-                    }
-                }
-            }
-        } else if (wechat_is_wayland_ret && name[0] == 'W' && strcmp(name, "WAYLAND_DISPLAY") == 0) {
-            uintptr_t ret = (uintptr_t)__builtin_return_address(0);
-            if (ret == wechat_is_wayland_ret) {
-                ensure_bridge_started_and_ready();
-                return NULL;
+char *getenv(const char *name)
+{
+    if (!next_getenv) next_getenv = dlsym(RTLD_NEXT, "getenv");
+    uintptr_t ret = (uintptr_t)__builtin_return_address(0);
+    if (ret == wechat_xopendisplay_env_ret && !strcmp(name, "DISPLAY")) {
+        void *frames[8];
+        int n = backtrace(frames, G_N_ELEMENTS(frames));
+        for (int i = 1; i < n; ++i) {
+            if ((uintptr_t)frames[i] == wechat_shared_xdisplay_ret) {
+                ensure_bridge();
+                break;
             }
         }
+    } else if (ret == wechat_is_wayland_ret && !strcmp(name, "WAYLAND_DISPLAY")) {
+        ensure_bridge();
+        return NULL;
     }
-#endif
-    return real_getenv_fn ? real_getenv_fn(name) : NULL;
+    return next_getenv(name);
 }

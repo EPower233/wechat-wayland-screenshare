@@ -1,26 +1,27 @@
-PREFIX      ?= /usr/local
-LIBDIR      ?= $(PREFIX)/lib64
-BINDIR      ?= $(PREFIX)/bin
-CC          ?= gcc
-CFLAGS      ?= -O2 -fno-omit-frame-pointer -fPIC -Wall -Wextra -Wno-nonnull-compare
-LDFLAGS     ?= -shared -ldl
-
-BUILD_DIR   := build
-HOOK_SO     := $(BUILD_DIR)/libwechat_share_hook.so
+CFLAGS ?= -O2 -Wall -Wextra -Wno-unused-parameter
+PACKAGES := gio-unix-2.0 libpipewire-0.3 xrandr xext cairo-xlib
 
 .PHONY: all clean install uninstall
+all: build/wechat-share-bridge build/libwechat_share_hook.so
 
-all: $(HOOK_SO)
+build/wechat-share-bridge: src/bridge.c src/portal.c src/portal.h
+	@pkg-config --print-errors --exists $(PACKAGES)
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -o $@ src/bridge.c src/portal.c \
+	    $$(pkg-config --cflags --libs $(PACKAGES))
 
-$(HOOK_SO): src/wechat_share_hook.c
-	@mkdir -p $(BUILD_DIR)
-	$(CC) $(CFLAGS) -DBRIDGE_BIN=\"$(BINDIR)/wechat-share-bridge\" -o $@ $< $(LDFLAGS)
+build/libwechat_share_hook.so: src/wechat_share_hook.c
+	@mkdir -p build
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) -fPIC -shared -Wl,-z,defs -o $@ $< \
+	    $$(pkg-config --cflags --libs glib-2.0) -ldl
 
 clean:
-	rm -rf $(BUILD_DIR)
-
-install: all
+	rm -rf build
+install:
 	./install.sh
-
 uninstall:
 	./uninstall.sh
+
+.PHONY: check
+check: all
+	bash tests/install.sh
