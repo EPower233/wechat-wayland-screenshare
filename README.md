@@ -26,6 +26,8 @@ make check
 
 - `./install.sh --medium` 让微信对 Noto Sans SC 和 Noto Sans CJK SC 请求使用中等字重。Fedora 可安装 `google-noto-sans-cjk-fonts`。缺少 Medium 时安装器会提示。
 - `./install.sh --fontconfig /绝对路径/fonts.conf` 复制自定义规则。文件应包含系统字体配置并使用绝对引用。
+- 输入框中的数字、空格、`#` 或 `*` 变灰、间距过大时，可用 `./install.sh --emoji-fallback`。它通过用户目录中的符号链接让 Qt 单独匹配 Noto Color Emoji，普通字符留给正文字体，键帽组合仍可使用表情字体。需要本机已安装彩色 Noto Color Emoji。不会复制字体文件或修改全局配置。
+- 可以组合使用，如 `./install.sh --emoji-fallback --medium` 或 `./install.sh --emoji-fallback --fontconfig /绝对路径/fonts.conf`。重装时去掉 `--emoji-fallback` 即可撤销。字体文件位置变化后重新安装。完整退出微信并重开，在输入框比较 `#123-456 * ABC 中文 😊 1️⃣`，无需发送。
 - 不加选项重新安装会移除本启动器的字体覆盖。规则仅传递给微信进程及其子进程。卸载用 `./uninstall.sh`。
 
 在 Fedora KDE 上验证过微信 4.1.13.29 的入口识别、桥接窗口读取和 Qt 字形选择。通话中的自动唤起、远端编码效果及其他桌面仍需验证。

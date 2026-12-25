@@ -1,6 +1,11 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 set -euo pipefail
+emoji=false
+if [[ ${1:-} == --emoji-fallback ]]; then
+    emoji=true
+    shift
+fi
 profile=
 if [[ ${1:-} == --fontconfig && $# == 2 ]]; then
     profile=$(realpath -e -- "$2")
@@ -27,9 +32,19 @@ if [[ -L "$libdir" || ( -e "$libdir" && ! -f "$libdir/.owner" ) ]]; then
     exit 1
 fi
 
+emoji_dir=$libdir/wechat-emoji
+if [[ -L $emoji_dir || -L $libdir/emoji.conf || ( -e $emoji_dir/color.ttf && ! -L $emoji_dir/color.ttf ) ]]; then
+    echo "Refusing to replace unmanaged emoji files in $libdir" >&2
+    exit 1
+fi
+remove_emoji() {
+    rm -f -- "$libdir/emoji.conf" "$emoji_dir/color.ttf"
+    if [[ -d $emoji_dir ]]; then rmdir -- "$emoji_dir"; fi
+}
 if [[ ${1:-} == --remove ]]; then
     rm -f -- "${managed[@]}"
     if [[ -d "$libdir" ]]; then
+        remove_emoji
         rm -f -- "$libdir/libwechat_share_hook.so" "$libdir/wechat-share-bridge" "$libdir/medium.conf" "$libdir/.owner"
         rmdir -- "$libdir"
     fi
@@ -65,12 +80,36 @@ case ${1:-} in
             exit 1
         fi
         FONTCONFIG_FILE="$profile" fc-match sans-serif >/dev/null ;;
-    '') ;;
-    *) echo 'Usage: ./install.sh [--medium | --fontconfig FILE]' >&2; exit 1 ;;
+    '') [[ $# == 0 ]] || exit 2 ;;
+    *) echo 'Usage: ./install.sh [--emoji-fallback] [--medium | --fontconfig FILE]' >&2; exit 1 ;;
 esac
 make all
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
+if $emoji; then
+    source_conf=${profile:-/etc/fonts/fonts.conf}
+    font=$(FONTCONFIG_FILE="$source_conf" fc-match -f '%{family[0]}|%{color}|%{file}' 'Noto Color Emoji')
+    file=${font#Noto Color Emoji|True|}
+    if [[ $file != /* || ! -f $file || ! -r $file ]]; then
+        echo 'Install Noto Color Emoji or omit --emoji-fallback.' >&2
+        exit 1
+    fi
+    mkdir "$stage/wechat-emoji"
+    ln -s -- "$file" "$stage/wechat-emoji/color.ttf"
+    make_config() {
+        printf '<fontconfig>\n  <include>'
+        printf '%s' "$1" | sed 's/\&/\&amp;/g;s/</\&lt;/g;s/>/\&gt;/g'
+        printf '</include>\n'
+        cat examples/emoji-fallback.xml
+        printf '</fontconfig>\n'
+    }
+    make_config "$source_conf" >"$stage/emoji.conf"
+    if [[ $(FONTCONFIG_FILE="$stage/emoji.conf" fc-match -f '%{family[0]}' 'WeChat Color Emoji') != 'WeChat Color Emoji' ]]; then
+        echo 'Could not validate the isolated emoji font.' >&2
+        exit 1
+    fi
+    if [[ -n $profile ]]; then make_config "$libdir/medium.conf" >"$stage/emoji.conf"; fi
+fi
 write_launcher() {
     printf '%s\n' '#!/usr/bin/env bash' "$marker" 'set -eu'
     printf 'libdir=%q\n' "$libdir"
@@ -79,7 +118,9 @@ write_launcher() {
     write_launcher
     printf 'app=%q\n' "$wechat_bin"
     cat <<'LAUNCH'
-if [[ -r "$libdir/medium.conf" ]]; then
+if [[ -r "$libdir/emoji.conf" && -r "$libdir/wechat-emoji/color.ttf" ]]; then
+    export FONTCONFIG_FILE="$libdir/emoji.conf"
+elif [[ -r "$libdir/medium.conf" ]]; then
     export FONTCONFIG_FILE="$libdir/medium.conf"
 fi
 if [[ ${XDG_SESSION_TYPE:-} == wayland && -n ${DISPLAY:-} ]]; then
@@ -110,6 +151,13 @@ if [[ -n ${profile:-} ]]; then
     install -m644 "$profile" "$libdir/medium.conf"
 else
     rm -f "$libdir/medium.conf"
+fi
+if $emoji; then
+    mkdir -p "$emoji_dir"
+    ln -sfnT -- "$file" "$emoji_dir/color.ttf"
+    install -m644 "$stage/emoji.conf" "$libdir/emoji.conf"
+else
+    remove_emoji
 fi
 {
     write_launcher

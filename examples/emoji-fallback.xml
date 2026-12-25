@@ -1,0 +1,12 @@
+  <!-- A separate scan name keeps Qt from using an explicit emoji family
+       for plain digits when the requested text family is unavailable. -->
+  <dir prefix="relative" salt="wechat-emoji-v1">wechat-emoji</dir>
+  <match target="scan">
+    <test name="file" compare="contains"><string>/wechat-emoji/</string></test>
+    <test name="family"><string>Noto Color Emoji</string></test>
+    <edit name="family" mode="assign_replace"><string>WeChat Color Emoji</string></edit>
+  </match>
+  <selectfont><rejectfont>
+    <pattern><patelt name="family"><string>Noto Color Emoji</string></patelt></pattern>
+  </rejectfont></selectfont>
+  <alias binding="strong"><family>Noto Color Emoji</family><prefer><family>WeChat Color Emoji</family></prefer></alias>
